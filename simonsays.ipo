@@ -1,0 +1,143 @@
+// ESP32 Simon Says (no buzzer) — uses internal pull-ups on valid GPIOs
+// LEDs on: 13, 14, 27, 26
+// Buttons on: 33, 32, 25, 4  (all support internal pull-ups)
+
+#include <Arduino.h>
+
+const uint8_t LED_PINS[4] = {13, 14, 27, 26};
+const uint8_t BTN_PINS[4] = {33, 32, 25, 4};   // <-- avoid 34/35 (no internal PUs)
+
+const uint16_t ON_TIME   = 350;  // ms LED on when playing sequence
+const uint16_t GAP_TIME  = 160;  // ms between notes in sequence
+const uint16_t PRESS_MIN = 20;   // ms debounce minimum press
+const uint16_t RELEASE_MIN = 20; // ms debounce release
+const uint16_t CLICK_ON   = 220; // ms light on when user presses
+const uint8_t  MAX_LEVELS = 100;
+
+uint8_t sequenceBuf[MAX_LEVELS];
+uint8_t level = 0;
+bool gameOverFlag = false;
+
+// --- Utility ---
+void setAllLEDs(bool on) {
+  for (uint8_t i = 0; i < 4; i++) digitalWrite(LED_PINS[i], on ? HIGH : LOW);
+}
+
+void blinkAll(uint8_t times, uint16_t onMs, uint16_t offMs) {
+  for (uint8_t i = 0; i < times; i++) {
+    setAllLEDs(true);  delay(onMs);
+    setAllLEDs(false); delay(offMs);
+  }
+}
+
+void lightOne(uint8_t idx, uint16_t ms) {
+  digitalWrite(LED_PINS[idx], HIGH);
+  delay(ms);
+  digitalWrite(LED_PINS[idx], LOW);
+}
+
+// Returns button index 0..3 when a (debounced) press is detected, else -1
+int8_t readButtonOnce() {
+  for (uint8_t i = 0; i < 4; i++) {
+    if (digitalRead(BTN_PINS[i]) == LOW) { // active-low with INPUT_PULLUP
+      // debounce press
+      delay(PRESS_MIN);
+      if (digitalRead(BTN_PINS[i]) == LOW) {
+        // wait for release (debounce)
+        while (digitalRead(BTN_PINS[i]) == LOW) {
+          delay(1);
+        }
+        delay(RELEASE_MIN);
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+// Wait until any button is pressed; return its index
+int8_t waitForButton() {
+  while (true) {
+    int8_t b = readButtonOnce();
+    if (b >= 0) return b;
+    delay(1);
+  }
+}
+
+// Play the current sequence visually
+void playSequence(uint8_t upto) {
+  delay(400);
+  for (uint8_t i = 0; i < upto; i++) {
+    uint8_t idx = sequenceBuf[i];
+    lightOne(idx, ON_TIME);
+    delay(GAP_TIME);
+  }
+}
+
+// Check the player's input for the current level; returns true if correct
+bool getPlayerInput(uint8_t upto) {
+  for (uint8_t i = 0; i < upto; i++) {
+    int8_t b = waitForButton();
+    // provide feedback
+    lightOne(b, CLICK_ON);
+    if (b != sequenceBuf[i]) return false;
+  }
+  return true;
+}
+
+void newGame() {
+  level = 0;
+  gameOverFlag = false;
+  // Seed RNG; esp_random() is available on ESP32
+  randomSeed(esp_random());
+  blinkAll(2, 180, 180);
+}
+
+void nextLevel() {
+  if (level < MAX_LEVELS) {
+    sequenceBuf[level] = random(0, 4);
+    level++;
+  }
+}
+
+void setup() {
+  for (uint8_t i = 0; i < 4; i++) {
+    pinMode(LED_PINS[i], OUTPUT);
+    digitalWrite(LED_PINS[i], LOW);
+  }
+  for (uint8_t i = 0; i < 4; i++) {
+    pinMode(BTN_PINS[i], INPUT_PULLUP); // OK for 33,32,25,4
+  }
+  Serial.begin(115200);
+  newGame();
+  nextLevel(); // start at level 1
+}
+
+void loop() {
+  if (gameOverFlag) {
+    // flash and restart
+    blinkAll(3, 180, 180);
+    delay(500);
+    newGame();
+    nextLevel();
+    return;
+  }
+
+  // Show current sequence
+  playSequence(level);
+
+  // Wait for player to repeat
+  if (getPlayerInput(level)) {
+    // success: short success flash for the last LED in sequence
+    uint8_t lastIdx = sequenceBuf[level - 1];
+    lightOne(lastIdx, 120);
+    delay(250);
+    nextLevel();
+  } else {
+    // wrong input
+    gameOverFlag = true;
+  }
+
+  // Small pause before next loop iteration
+  delay(300);
+}
